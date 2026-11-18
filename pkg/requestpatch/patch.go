@@ -198,14 +198,31 @@ func decodeEffects(data []byte, allowed ...string) ([]Effect, error) {
 	return effects, nil
 }
 
+// DecodeOperations reads an RFC 6902 JSON Patch operation array from raw JSON
+// and enforces MaxOperations.
+func DecodeOperations(data json.RawMessage) ([]Operation, error) {
+	ops, err := decodeOperationsNamed(data, "bodyPatch")
+	if err != nil {
+		return nil, err
+	}
+	if len(ops) > MaxOperations {
+		return nil, fmt.Errorf("bodyPatch must not exceed %d operations", MaxOperations)
+	}
+	return ops, nil
+}
+
 func decodeOperations(data json.RawMessage, effectIndex int) ([]Operation, error) {
+	return decodeOperationsNamed(data, fmt.Sprintf("effects[%d].ops", effectIndex))
+}
+
+func decodeOperationsNamed(data json.RawMessage, arrayName string) ([]Operation, error) {
 	var items []json.RawMessage
 	if err := common.Unmarshal(data, &items); err != nil || data == nil {
-		return nil, fmt.Errorf("effects[%d].ops must be an array", effectIndex)
+		return nil, fmt.Errorf("%s must be an array", arrayName)
 	}
 	operations := make([]Operation, 0, len(items))
 	for index, item := range items {
-		subject := fmt.Sprintf("effects[%d].ops[%d]", effectIndex, index)
+		subject := fmt.Sprintf("%s[%d]", arrayName, index)
 		members, err := objectMembers(item, subject)
 		if err != nil {
 			return nil, err
@@ -340,6 +357,16 @@ func Apply(body []byte, header http.Header, effects []Effect, protected func(nam
 	encoded.Grow(len(body))
 	document.encode(&encoded)
 	return encoded.Bytes(), nextHeader, nil
+}
+
+// ApplyJSONPatch applies RFC 6902 operations to a JSON body and returns the
+// patched bytes without mutating the caller's slice.
+func ApplyJSONPatch(body []byte, ops []Operation) ([]byte, error) {
+	if len(ops) == 0 {
+		return bytes.Clone(body), nil
+	}
+	patched, _, err := Apply(body, nil, []Effect{{Type: EffectJSONPatch, Ops: ops}}, nil)
+	return patched, err
 }
 
 // hopByHopHeaders are the RFC 9110 connection-specific headers.

@@ -222,6 +222,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	} else if input.Body, err = io.ReadAll(requestBody); err != nil {
 		return nil, err
 	}
+	clientBody := input.Body
 	first := jsplugin.ConvertedRequest{Body: input.Body}
 	body := input.Body
 	// formOrFile is set when the plugin sends a form or a client file:
@@ -235,7 +236,10 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 			return a.openWebSocket(c, info, first)
 		}
 		if first.HasBody() {
-			if body, a.contentType, err = upstreamBody(first, files, formRequest); err != nil {
+			if body, a.contentType, err = resolveConvertedBody(first, clientBody, files, formRequest); err != nil {
+				if errors.Is(err, common.ErrRequestBodyTooLarge) {
+					return nil, types.NewErrorWithStatusCode(fmt.Errorf("plugin %s convertRequest: %w", a.plugin.Meta.Key, err), types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
+				}
 				return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 			}
 		} else {
@@ -259,7 +263,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 		}
 	}
 	if pluginRoute {
-		return a.runChain(c, info, first, body, a.contentType, files)
+		return a.runChain(c, info, first, body, a.contentType, clientBody, files)
 	}
 
 	a.useTarget(first.Path, first.URL)
@@ -326,6 +330,33 @@ func requestForm(form *multipart.Form, model string) (*jsplugin.RequestForm, map
 		}
 	}
 	return input, files
+}
+
+// resolveConvertedBody resolves the wire body and content-type for a
+// ConvertedRequest step, applying useClientBody and bodyPatch when requested.
+func resolveConvertedBody(step jsplugin.ConvertedRequest, clientBody []byte, files map[string]*multipart.FileHeader, formRequest bool) ([]byte, string, error) {
+	if step.UseClientBody {
+		if formRequest || clientBody == nil {
+			return nil, "", errors.New("useClientBody requires a non-multipart client request body")
+		}
+		body := bytes.Clone(clientBody)
+		if len(step.BodyPatch) > 0 {
+			ops, err := requestpatch.DecodeOperations(step.BodyPatch)
+			if err != nil {
+				return nil, "", err
+			}
+			patched, err := requestpatch.ApplyJSONPatch(body, ops)
+			if err != nil {
+				return nil, "", err
+			}
+			if len(patched) > len(body) && requestplugin.OverBodyLimit(patched) {
+				return nil, "", common.ErrRequestBodyTooLarge
+			}
+			body = patched
+		}
+		return body, cmp.Or(step.ContentType, "application/json"), nil
+	}
+	return upstreamBody(step, files, formRequest)
 }
 
 // upstreamBody is the body a convertRequest result sends and its content
@@ -803,6 +834,9 @@ func upstreamErrorResponse(upstreamErr *jsplugin.UpstreamError, upstreamStatus i
 	}
 	if upstreamErr.Code != "" {
 		relayError["code"] = upstreamErr.Code
+	}
+	if upstreamErr.Param != "" {
+		relayError["param"] = upstreamErr.Param
 	}
 	body, _ := common.Marshal(map[string]any{"error": relayError})
 	return &http.Response{

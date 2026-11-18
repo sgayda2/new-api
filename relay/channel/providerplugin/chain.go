@@ -47,7 +47,7 @@ func (o stepOutcome) close() {
 // plugin chains after it, and returns the client response. A rejected
 // credential or token is renewed once per client request, and the request it
 // rejected is sent again.
-func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first jsplugin.ConvertedRequest, body []byte, contentType string, files map[string]*multipart.FileHeader) (any, error) {
+func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first jsplugin.ConvertedRequest, body []byte, contentType string, clientBody []byte, files map[string]*multipart.FileHeader) (any, error) {
 	step, state := first, first.State
 	renewed := false
 	for followUps := 0; ; {
@@ -78,7 +78,10 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 			return nil, types.NewError(fmt.Errorf("plugin %s chained more than %d requests", a.plugin.Meta.Key, MaxFollowUps), types.ErrorCodeBadResponse)
 		}
 		step, state = *outcome.next, outcome.state
-		if body, contentType, err = nextRequestBody(step, files); err != nil {
+		if body, contentType, err = nextRequestBody(step, clientBody, files); err != nil {
+			if errors.Is(err, common2.ErrRequestBodyTooLarge) {
+				return nil, types.NewErrorWithStatusCode(fmt.Errorf("plugin %s next request: %w", a.plugin.Meta.Key, err), types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
+			}
 			return nil, types.NewError(fmt.Errorf("plugin %s next request: %w", a.plugin.Meta.Key, err), types.ErrorCodeBadResponse)
 		}
 		if err = sleep(c.Request.Context(), step.Delay); err != nil {
@@ -88,13 +91,14 @@ func (a *Adaptor) runChain(c *gin.Context, info *relaycommon.RelayInfo, first js
 }
 
 // nextRequestBody is the body and content type of a chained request: its
-// body with $file markers filled in, its form, its client file, or none.
-func nextRequestBody(step jsplugin.ConvertedRequest, files map[string]*multipart.FileHeader) ([]byte, string, error) {
+// body with $file markers filled in, client body with optional bodyPatch,
+// its form, its client file, or none.
+func nextRequestBody(step jsplugin.ConvertedRequest, clientBody []byte, files map[string]*multipart.FileHeader) ([]byte, string, error) {
 	if !step.HasBody() {
 		return nil, "", nil
 	}
-	body, contentType, err := upstreamBody(step, files, false)
-	if err != nil || step.Body == nil {
+	body, contentType, err := resolveConvertedBody(step, clientBody, files, false)
+	if err != nil || (step.Body == nil && !step.UseClientBody) {
 		return body, contentType, err
 	}
 	body, err = replaceFileMarkers(body, files)

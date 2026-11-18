@@ -235,7 +235,7 @@ func balanceURL(baseURL string, step jsplugin.ConvertedRequest) (string, error) 
 // method, headers and body, the credential's headers and query, the channel's
 // header overrides and signRequest.
 func (a *Adaptor) sendManagement(ctx context.Context, info *relaycommon.RelayInfo, requestURL string, header http.Header, step jsplugin.ConvertedRequest, client ManagementClient) (*http.Response, error) {
-	body, contentType, err := nextRequestBody(step, nil)
+	body, contentType, err := nextRequestBody(step, nil, nil)
 	if err != nil {
 		return nil, err
 	}
