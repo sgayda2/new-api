@@ -44,13 +44,14 @@ var ErrMetadataSyncConflict = errors.New("metadata changed; preview again before
 var MetadataSyncFields = []string{"description", "icon", "tags", "vendor", "endpoints", "name_rule", "status"}
 
 type MetadataValues struct {
-	Description string `json:"description"`
-	Icon        string `json:"icon"`
-	Tags        string `json:"tags"`
-	Vendor      string `json:"vendor"`
-	Endpoints   string `json:"endpoints"`
-	NameRule    int    `json:"name_rule"`
-	Status      int    `json:"status"`
+	Description  string `json:"description"`
+	Icon         string `json:"icon"`
+	Tags         string `json:"tags"`
+	Vendor       string `json:"vendor"`
+	Endpoints    string `json:"endpoints"`
+	Capabilities string `json:"capabilities"`
+	NameRule     int    `json:"name_rule"`
+	Status       int    `json:"status"`
 }
 
 type MetadataSyncSelection struct {
@@ -103,7 +104,35 @@ func ValidateMetadataValues(values MetadataValues) error {
 	if values.Status != 0 && values.Status != 1 {
 		return errors.New("invalid catalog visibility")
 	}
-	return ValidateModelEndpoints(values.Endpoints)
+	if err := ValidateModelEndpoints(values.Endpoints); err != nil {
+		return err
+	}
+	return ValidateModelCapabilities(values.Capabilities)
+}
+
+func ValidateModelCapabilities(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var obj map[string]any
+	if err := common.UnmarshalJsonStr(raw, &obj); err != nil || obj == nil {
+		return errors.New("capabilities must be a JSON object")
+	}
+	var caps ModelCapabilities
+	if err := common.UnmarshalJsonStr(raw, &caps); err != nil {
+		return fmt.Errorf("invalid capabilities: %w", err)
+	}
+	for name, ptr := range map[string]*int{
+		"context_length":        caps.ContextLength,
+		"max_model_len":         caps.MaxModelLen,
+		"max_output_tokens":     caps.MaxOutputTokens,
+		"max_completion_tokens": caps.MaxCompletionTokens,
+	} {
+		if ptr != nil && *ptr < 0 {
+			return fmt.Errorf("capabilities.%s must be non-negative", name)
+		}
+	}
+	return nil
 }
 
 // ValidateModelEndpoints accepts the existing map form (custom paths) and
