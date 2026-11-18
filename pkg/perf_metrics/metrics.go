@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/prommetrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
@@ -57,6 +58,7 @@ func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr 
 	if generationMs <= 0 {
 		generationMs = latencyMs
 	}
+	prommetrics.ObserveRelay(info.OriginModelName, info.UsingGroup, outcome == OutcomeSuccess, latencyMs, hasTtft, ttftMs)
 	Record(Sample{
 		Model:        info.OriginModelName,
 		Group:        info.UsingGroup,

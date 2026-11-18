@@ -313,3 +313,54 @@ func CacheUpdateChannel(channel *Channel) {
 	channelSyncLock.Unlock()
 	InvalidatePricingCache()
 }
+
+// ChannelStatusSnapshot holds a point-in-time summary of a channel for telemetry.
+type ChannelStatusSnapshot struct {
+	ID     int
+	Name   string
+	Type   int
+	Status int
+}
+
+// SnapshotChannels returns a read-only snapshot of all configured channels sorted by ID.
+func SnapshotChannels() []ChannelStatusSnapshot {
+	if common.MemoryCacheEnabled {
+		channelSyncLock.RLock()
+		if channelsIDM != nil {
+			snapshots := make([]ChannelStatusSnapshot, 0, len(channelsIDM))
+			for _, ch := range channelsIDM {
+				if ch == nil {
+					continue
+				}
+				snapshots = append(snapshots, ChannelStatusSnapshot{
+					ID:     ch.Id,
+					Name:   ch.Name,
+					Type:   ch.Type,
+					Status: ch.Status,
+				})
+			}
+			channelSyncLock.RUnlock()
+			sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].ID < snapshots[j].ID })
+			return snapshots
+		}
+		channelSyncLock.RUnlock()
+	}
+	if DB == nil {
+		return nil
+	}
+	var channels []Channel
+	if err := DB.Select("id, name, type, status").Find(&channels).Error; err != nil {
+		return nil
+	}
+	snapshots := make([]ChannelStatusSnapshot, len(channels))
+	for i, ch := range channels {
+		snapshots[i] = ChannelStatusSnapshot{
+			ID:     ch.Id,
+			Name:   ch.Name,
+			Type:   ch.Type,
+			Status: ch.Status,
+		}
+	}
+	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].ID < snapshots[j].ID })
+	return snapshots
+}
