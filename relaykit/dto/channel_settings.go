@@ -39,6 +39,35 @@ type ChannelSettings struct {
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
+	// AllowedPaths optionally restricts which request URL paths this channel
+	// serves (exact match or trailing `*` prefix match). Empty permits all paths.
+	AllowedPaths []string `json:"allowed_paths,omitempty"`
+}
+
+// MatchesRequestPath reports whether requestPath is permitted by AllowedPaths.
+// When AllowedPaths or requestPath is empty, all request paths are permitted.
+func (s ChannelSettings) MatchesRequestPath(requestPath string) bool {
+	if len(s.AllowedPaths) == 0 || requestPath == "" {
+		return true
+	}
+	hasPattern := false
+	for _, pattern := range s.AllowedPaths {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		hasPattern = true
+		if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+			if strings.HasPrefix(requestPath, prefix) {
+				return true
+			}
+			continue
+		}
+		if requestPath == pattern {
+			return true
+		}
+	}
+	return !hasPattern
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,

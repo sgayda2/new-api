@@ -118,6 +118,16 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
+	reqPath := param.RequestPath
+	if reqPath == "" && param.Ctx != nil && param.Ctx.Request != nil && param.Ctx.Request.URL != nil {
+		reqPath = param.Ctx.Request.URL.Path
+	}
+	if reqPath != "" && !hasRequestPathFilter(filters) {
+		filters = append(append([]dto.ChannelFilter(nil), filters...), dto.ChannelFilter{
+			Kind:        dto.FilterRequestPath,
+			RequestPath: reqPath,
+		})
+	}
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
@@ -212,6 +222,15 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		return nil, param.TokenGroup, err
 	}
 	return channel, param.TokenGroup, nil
+}
+
+func hasRequestPathFilter(filters []dto.ChannelFilter) bool {
+	for _, f := range filters {
+		if f.Kind == dto.FilterRequestPath {
+			return true
+		}
+	}
+	return false
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {

@@ -2,6 +2,7 @@ package model
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
@@ -94,6 +95,11 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 	case dto.FilterRequestPath:
 		if filter.RequestPath == "" {
 			return true
+		}
+		if ch.Setting != nil && strings.Contains(*ch.Setting, "allowed_paths") {
+			if !ch.GetSetting().MatchesRequestPath(filter.RequestPath) {
+				return false
+			}
 		}
 		if !constant.IsAdvancedCustomChannel(ch.Type) {
 			return true
