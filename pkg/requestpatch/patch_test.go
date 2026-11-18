@@ -235,3 +235,22 @@ func TestCopyStopsAtTheBodyLimit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, len(patched), 500_000)
 }
+
+func TestMaxOperationsAllows1024Ops(t *testing.T) {
+	require.Equal(t, 1024, MaxOperations)
+	var docBuilder strings.Builder
+	docBuilder.WriteString("{")
+	ops := make([]string, 600)
+	for i := range 600 {
+		if i > 0 {
+			docBuilder.WriteString(",")
+		}
+		key := "k" + strconv.Itoa(i)
+		docBuilder.WriteString(`"` + key + `":null`)
+		ops[i] = `{"op":"remove","path":"/` + key + `"}`
+	}
+	docBuilder.WriteString(`,"keep":1}`)
+	patched, _, err := Apply([]byte(docBuilder.String()), nil, decode(t, `[{"type":"json.patch","ops":[`+strings.Join(ops, ",")+`]}]`), nil)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"keep":1}`, string(patched))
+}
