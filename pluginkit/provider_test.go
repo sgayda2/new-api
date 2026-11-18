@@ -724,7 +724,7 @@ export function convertStreamEvent(ctx, input) { return JSON.parse(input.data); 
 		want   *UpstreamError
 		err    string
 	}{
-		"full":             {result: `{"error":{"status":429,"message":"slow down","type":"rate_limit","code":"1302"}}`, want: &UpstreamError{Status: 429, Message: "slow down", Type: "rate_limit", Code: "1302"}},
+		"full":             {result: `{"error":{"status":429,"message":"slow down","type":"rate_limit","code":"1302","param":"messages"}}`, want: &UpstreamError{Status: 429, Message: "slow down", Type: "rate_limit", Code: "1302", Param: "messages"}},
 		"message only":     {result: `{"error":{"message":"bad"}}`, want: &UpstreamError{Message: "bad"}},
 		"null error":       {result: `{"error":null,"body":"y"}`},
 		"long message":     {result: `{"error":{"message":"` + long + `","code":"` + strings.Repeat("c", 300) + `"}}`, want: &UpstreamError{Message: strings.Repeat("é", 4096), Code: strings.Repeat("c", 256)}},
@@ -1241,4 +1241,73 @@ func TestLocalizedTextFallbackIsDeterministic(t *testing.T) {
 			assert.Equal(t, tc.want, tc.text.Text(tc.lang))
 		})
 	}
+}
+
+func TestConvertRequestUseClientBodyAndBodyPatch(t *testing.T) {
+	plugin := compileProviderPlugin(t, `[{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions", converter: "plugin"}]`, `
+export function convertRequest(ctx, req) {
+  if (req.model === "probe-then-forward") {
+    return { body: { classify: true }, state: { target: "qwen-27b" } };
+  }
+  if (req.model === "forward-patched") {
+    return {
+      useClientBody: true,
+      bodyPatch: [{ op: "replace", path: "/model", value: "qwen-35b" }],
+      headers: { "X-Forwarded-Raw": "1" }
+    };
+  }
+  if (req.model === "conflict-body") {
+    return { body: {}, useClientBody: true };
+  }
+  if (req.model === "patch-without-client-body") {
+    return { body: {}, bodyPatch: [{ op: "remove", path: "/a" }] };
+  }
+  if (req.model === "get-with-client-body") {
+    return { method: "GET", useClientBody: true };
+  }
+  return { useClientBody: true };
+}
+export function convertResponse(ctx, resp) {
+  return {
+    next: {
+      url: ctx.baseUrl + "/v1/chat/completions",
+      useClientBody: true,
+      bodyPatch: [
+        { op: "replace", path: "/model", value: ctx.state.target },
+        { op: "remove", path: "/reasoning" }
+      ]
+    }
+  };
+}
+export function convertStreamEvent() { return { events: [] }; }`)
+	ctx := context.Background()
+	converted, err := plugin.CallConvertRequest(ctx, HookContext{BaseURL: "b"}, ConvertInput{Body: []byte(`{"model":"forward-patched"}`), Model: "forward-patched"})
+	require.NoError(t, err)
+	assert.True(t, converted.UseClientBody)
+	assert.True(t, converted.HasBody())
+	assert.Nil(t, converted.Body)
+	var patchOps []map[string]any
+	require.NoError(t, json.Unmarshal(converted.BodyPatch, &patchOps))
+	require.Len(t, patchOps, 1)
+	assert.Equal(t, "replace", patchOps[0]["op"])
+	assert.Equal(t, "/model", patchOps[0]["path"])
+
+	_, err = plugin.CallConvertRequest(ctx, HookContext{BaseURL: "b"}, ConvertInput{Body: []byte(`{}`), Model: "conflict-body"})
+	require.ErrorContains(t, err, "useClientBody cannot be combined with body, form, file or websocket")
+
+	_, err = plugin.CallConvertRequest(ctx, HookContext{BaseURL: "b"}, ConvertInput{Body: []byte(`{}`), Model: "patch-without-client-body"})
+	require.ErrorContains(t, err, "bodyPatch requires useClientBody: true")
+
+	_, err = plugin.CallConvertRequest(ctx, HookContext{BaseURL: "b"}, ConvertInput{Body: []byte(`{}`), Model: "get-with-client-body"})
+	require.ErrorContains(t, err, "with method GET has no body")
+
+	resp, upstreamErr, err := plugin.CallConvertResponse(ctx, HookContext{BaseURL: "http://upstream.example", State: json.RawMessage(`{"target":"qwen-27b"}`)}, 200, nil, []byte(`{"route":"27b"}`))
+	require.NoError(t, err)
+	require.Nil(t, upstreamErr)
+	require.NotNil(t, resp.Next)
+	assert.True(t, resp.Next.UseClientBody)
+	assert.True(t, resp.Next.HasBody())
+	var nextPatchOps []map[string]any
+	require.NoError(t, json.Unmarshal(resp.Next.BodyPatch, &nextPatchOps))
+	require.Len(t, nextPatchOps, 2)
 }

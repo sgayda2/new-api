@@ -1,6 +1,7 @@
 package requestpatch
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -234,4 +235,17 @@ func TestCopyStopsAtTheBodyLimit(t *testing.T) {
 	patched, _, err := Apply(body, nil, decode(t, `[{"type":"json.patch","ops":[`+strings.Join(ops[:9], ",")+`]}]`), nil)
 	require.NoError(t, err)
 	assert.Greater(t, len(patched), 500_000)
+}
+
+func TestDecodeOperationsAndApplyJSONPatch(t *testing.T) {
+	ops, err := DecodeOperations(json.RawMessage(`[{"op":"replace","path":"/model","value":"qwen-35b"},{"op":"remove","path":"/reasoning"}]`))
+	require.NoError(t, err)
+	require.Len(t, ops, 2)
+
+	patched, err := ApplyJSONPatch([]byte(`{"model":"auto","reasoning":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`), ops)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model":"qwen-35b","messages":[{"role":"user","content":"hi"}]}`, string(patched))
+
+	_, err = DecodeOperations(json.RawMessage(`{"op":"remove"}`))
+	require.ErrorContains(t, err, "bodyPatch must be an array")
 }

@@ -594,12 +594,14 @@ func (f *RequestForm) value() map[string]any {
 // ContentType is empty for the default; Path or URL replaces the route's
 // upstream address, both empty to keep it.
 type ConvertedRequest struct {
-	Body        []byte
-	Form        *ConvertedForm
-	File        string
-	ContentType string
-	Path        string
-	URL         string
+	Body          []byte
+	UseClientBody bool
+	BodyPatch     json.RawMessage
+	Form          *ConvertedForm
+	File          string
+	ContentType   string
+	Path          string
+	URL           string
 	// Method is empty for the default: the client's method for the first
 	// request, POST for a next request with a body and GET for one without.
 	Method  string
@@ -619,9 +621,10 @@ type ConvertedRequest struct {
 	Delay time.Duration
 }
 
-// HasBody reports whether the request carries a body, a form or a file.
+// HasBody reports whether the request carries a body, client body forwarding,
+// a form or a file.
 func (r ConvertedRequest) HasBody() bool {
-	return r.Body != nil || r.Form != nil || r.File != ""
+	return r.UseClientBody || r.Body != nil || r.Form != nil || r.File != ""
 }
 
 // WebSocketRequest is the upstream WebSocket session of a convertRequest
@@ -703,14 +706,22 @@ func decodeConvertedRequest(object map[string]any, text json.RawMessage, subject
 	allowed := []string{"body", "contentType", "path", "url", "method", "headers"}
 	switch kind {
 	case requestFirst:
-		allowed = append(allowed, "form", "file", "stream", "nativeResponse", "state", "websocket")
+		allowed = append(allowed, "useClientBody", "bodyPatch", "form", "file", "stream", "nativeResponse", "state", "websocket")
 	case requestNext:
-		allowed = append(allowed, "form", "file", "stream", "nativeResponse", "delayMs")
+		allowed = append(allowed, "useClientBody", "bodyPatch", "form", "file", "stream", "nativeResponse", "delayMs")
 	case requestBalance:
 		allowed = append(allowed, "state")
 	}
 	if err := allowMembers(object, subject, allowed...); err != nil {
 		return ConvertedRequest{}, err
+	}
+	var useClientBody bool
+	if value, exists := object["useClientBody"]; exists && value != nil {
+		flag, isBool := value.(bool)
+		if !isBool {
+			return ConvertedRequest{}, fmt.Errorf("%s useClientBody must be a boolean", subject)
+		}
+		useClientBody = flag
 	}
 	shapes := 0
 	for _, name := range []string{"body", "form", "file", "websocket"} {
@@ -718,7 +729,13 @@ func decodeConvertedRequest(object map[string]any, text json.RawMessage, subject
 			shapes++
 		}
 	}
+	if useClientBody {
+		shapes++
+	}
 	if shapes > 1 {
+		if useClientBody {
+			return ConvertedRequest{}, fmt.Errorf("%s useClientBody cannot be combined with body, form, file or websocket", subject)
+		}
 		return ConvertedRequest{}, fmt.Errorf("%s must have only one of body, form, file and websocket", subject)
 	}
 	var converted ConvertedRequest
@@ -774,6 +791,25 @@ func decodeConvertedRequest(object map[string]any, text json.RawMessage, subject
 			return ConvertedRequest{}, fmt.Errorf("%s delayMs must be an integer from 0 to %d", subject, maxNextDelay.Milliseconds())
 		}
 		converted.Delay = time.Duration(milliseconds) * time.Millisecond
+	}
+	if useClientBody {
+		converted.UseClientBody = true
+	}
+	if rawPatch, exists := object["bodyPatch"]; exists && rawPatch != nil {
+		if !converted.UseClientBody {
+			return ConvertedRequest{}, fmt.Errorf("%s bodyPatch requires useClientBody: true", subject)
+		}
+		items, ok := rawPatch.([]any)
+		if !ok {
+			return ConvertedRequest{}, fmt.Errorf("%s bodyPatch must be an array", subject)
+		}
+		if len(items) > 0 {
+			encodedPatch, marshalErr := json.Marshal(items)
+			if marshalErr != nil {
+				return ConvertedRequest{}, fmt.Errorf("%s bodyPatch: %w", subject, marshalErr)
+			}
+			converted.BodyPatch = encodedPatch
+		}
 	}
 	switch {
 	case object["websocket"] != nil:
@@ -1028,6 +1064,7 @@ type UpstreamError struct {
 	Message string
 	Type    string
 	Code    string
+	Param   string
 }
 
 func (e *UpstreamError) Error() string {
@@ -1430,7 +1467,7 @@ func resultUpstreamError(object map[string]any, hook string) (*UpstreamError, er
 	if !ok {
 		return nil, fmt.Errorf("%s must be an object", subject)
 	}
-	if err := allowMembers(errorObject, hook+" error", "status", "message", "type", "code"); err != nil {
+	if err := allowMembers(errorObject, hook+" error", "status", "message", "type", "code", "param"); err != nil {
 		return nil, err
 	}
 	var result UpstreamError
@@ -1449,7 +1486,7 @@ func resultUpstreamError(object map[string]any, hook string) (*UpstreamError, er
 	for _, member := range []struct {
 		name   string
 		target *string
-	}{{"type", &result.Type}, {"code", &result.Code}} {
+	}{{"type", &result.Type}, {"code", &result.Code}, {"param", &result.Param}} {
 		text, textErr := optionalString(errorObject, member.name, subject)
 		if textErr != nil {
 			return nil, textErr

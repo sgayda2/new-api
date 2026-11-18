@@ -2303,3 +2303,71 @@ export function ingress(ctx, req) {
 	require.NoError(t, model.DB.Order("id DESC").First(&task).Error)
 	assert.Equal(t, "mail [email] a cat", task.Prompt)
 }
+
+func TestProviderPluginUseClientBodyPatchChainAndErrorParam(t *testing.T) {
+	harness := newRelayHarness(t)
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "smart-chain", name: "Smart Chain", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions", converter: "plugin"}]
+};
+export function convertRequest(ctx, req) {
+  if (req.body.messages[0].content === "trigger-param-err") {
+    return { path: "/probe", body: { probe: true }, stream: false, state: { phase: "param_err" } };
+  }
+  return {
+    path: "/classify",
+    body: { prompt: req.body.messages[0].content },
+    stream: false,
+    state: { phase: "classify" }
+  };
+}
+export function convertResponse(ctx, resp) {
+  if (ctx.state && ctx.state.phase === "param_err") {
+    return { error: { status: 400, message: "Context too long", type: "invalid_request_error", code: "context_length_exceeded", param: "messages" } };
+  }
+  if (ctx.state && ctx.state.phase === "classify") {
+    const decision = JSON.parse(resp.body);
+    return {
+      next: {
+        url: ctx.baseUrl + "/v1/chat/completions",
+        method: "POST",
+        useClientBody: true,
+        bodyPatch: [
+          { op: "replace", path: "/model", value: decision.target },
+          { op: "remove", path: "/temperature" }
+        ]
+      }
+    };
+  }
+  return { body: resp.body, contentType: "application/json" };
+}
+export function convertStreamEvent() { return { events: [] }; }`)
+
+	harness.install(t, harness.pluginChannel("smart-chain", "secret"))
+
+	harness.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		if request.URL == "/classify" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"target":"gpt-4o-mini"}`)
+			return
+		}
+		writeChat(w, request)
+	}
+
+	largePayload := strings.Repeat("x", 1024)
+	body := `{"model":"gpt-4o-mini","temperature":0.7,"messages":[{"role":"user","content":"` + largePayload + `"}],"max_tokens":32}`
+	outcome := harness.post(t, "/v1/chat/completions", body)
+	require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+
+	requests := harness.upstream.captured()
+	require.Len(t, requests, 2)
+	assert.Equal(t, "/classify", requests[0].URL)
+	assert.Equal(t, "/v1/chat/completions", requests[1].URL)
+	assert.False(t, gjson.Get(requests[1].Body, "temperature").Exists(), "bodyPatch removed /temperature")
+	assert.Equal(t, largePayload, gjson.Get(requests[1].Body, "messages.0.content").Str, "useClientBody preserved large message payload intact")
+
+	harness.upstream.reset()
+	errOutcome := harness.post(t, "/v1/chat/completions", `{"model":"`+relayTestModel+`","messages":[{"role":"user","content":"trigger-param-err"}]}`)
+	require.Equal(t, http.StatusBadRequest, errOutcome.status, errOutcome.body)
+	assert.Equal(t, "messages", gjson.Get(errOutcome.body, "error.param").Str)
+	assert.Equal(t, "context_length_exceeded", gjson.Get(errOutcome.body, "error.code").Str)
+}
