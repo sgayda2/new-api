@@ -1,10 +1,12 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -36,6 +38,7 @@ const (
 	dashboardCredentialUnmatched dashboardCredentialKind = iota
 	dashboardCredentialInternal
 	dashboardCredentialPAT
+	dashboardCredentialAdminToken
 )
 
 func validUserInfo(username string, role int) bool {
@@ -207,6 +210,10 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 	if !ok {
 		return nil, service.AuthIdentity{}, dashboardCredentialUnmatched, nil
 	}
+	if matchAdminAPIToken(raw) {
+		user := resolveAdminAPITokenUser()
+		return user, service.AuthIdentity{UserID: user.Id, UserAuthVersion: user.AuthVersion}, dashboardCredentialAdminToken, nil
+	}
 	identity, internal, err := service.ParseDashboardAccessToken(raw)
 	if internal {
 		if err != nil {
@@ -354,6 +361,40 @@ func authorizationToken(header string) (string, bool) {
 		return "", false
 	}
 	return header, header != ""
+}
+
+func matchAdminAPIToken(raw string) bool {
+	configured := strings.TrimSpace(os.Getenv("ADMIN_API_TOKEN"))
+	if configured == "" {
+		return false
+	}
+	return len(raw) == len(configured) && subtle.ConstantTimeCompare([]byte(raw), []byte(configured)) == 1
+}
+
+func resolveAdminAPITokenUser() *model.UserBase {
+	if model.DB != nil {
+		var u model.User
+		if err := model.DB.Where("role >= ? AND status = ?", common.RoleRootUser, common.UserStatusEnabled).Order("id asc").First(&u).Error; err == nil && u.Id > 0 {
+			return &model.UserBase{
+				Id:          u.Id,
+				Username:    u.Username,
+				Group:       u.Group,
+				Email:       u.Email,
+				Quota:       u.Quota,
+				Status:      u.Status,
+				Role:        u.Role,
+				Setting:     u.Setting,
+				AuthVersion: u.AuthVersion,
+			}
+		}
+	}
+	return &model.UserBase{
+		Id:       1,
+		Username: "root",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+		Role:     common.RoleRootUser,
+	}
 }
 
 func setDashboardAuthContext(c *gin.Context, user *model.UserBase, identity service.AuthIdentity, useAccessToken bool) {
