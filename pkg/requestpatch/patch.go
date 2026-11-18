@@ -33,7 +33,7 @@ const (
 // Bounds on one effects list.
 const (
 	MaxEffects    = 32
-	MaxOperations = 512
+	MaxOperations = 1024
 	MaxHeaders    = 64
 	maxDepth      = 128
 	// maxEffortLength bounds a reasoning.set effort; the host maps the value.

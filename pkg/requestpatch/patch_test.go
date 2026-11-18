@@ -248,4 +248,20 @@ func TestDecodeOperationsAndApplyJSONPatch(t *testing.T) {
 
 	_, err = DecodeOperations(json.RawMessage(`{"op":"remove"}`))
 	require.ErrorContains(t, err, "bodyPatch must be an array")
+
+	var docBuilder strings.Builder
+	docBuilder.WriteString("{")
+	ops600 := make([]Operation, 600)
+	for i := range 600 {
+		if i > 0 {
+			docBuilder.WriteString(",")
+		}
+		key := "k" + strconv.Itoa(i)
+		docBuilder.WriteString(`"` + key + `":null`)
+		ops600[i] = Operation{Op: "remove", Path: "/" + key}
+	}
+	docBuilder.WriteString(`,"keep":1}`)
+	patched600, err := ApplyJSONPatch([]byte(docBuilder.String()), ops600)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"keep":1}`, string(patched600))
 }
