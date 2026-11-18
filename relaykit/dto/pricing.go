@@ -4,11 +4,21 @@ import "github.com/QuantumNous/new-api/relaykit/types"
 
 // 这里不好动就不动了，本来想独立出来的（
 type OpenAIModels struct {
-	Id                     string               `json:"id"`
-	Object                 string               `json:"object"`
-	Created                int                  `json:"created"`
-	OwnedBy                string               `json:"owned_by"`
-	SupportedEndpointTypes []types.EndpointType `json:"supported_endpoint_types"`
+	Id                       string               `json:"id"`
+	Object                   string               `json:"object"`
+	Created                  int                  `json:"created"`
+	OwnedBy                  string               `json:"owned_by"`
+	SupportedEndpointTypes   []types.EndpointType `json:"supported_endpoint_types"`
+	ContextLength            *int                 `json:"context_length,omitempty"`
+	MaxModelLen              *int                 `json:"max_model_len,omitempty"`
+	MaxOutputTokens          *int                 `json:"max_output_tokens,omitempty"`
+	MaxCompletionTokens      *int                 `json:"max_completion_tokens,omitempty"`
+	InputModalities          []string             `json:"input_modalities,omitempty"`
+	OutputModalities         []string             `json:"output_modalities,omitempty"`
+	Reasoning                *bool                `json:"reasoning,omitempty"`
+	SupportedReasoningLevels []string             `json:"supported_reasoning_levels,omitempty"`
+	DefaultReasoningLevel    string               `json:"default_reasoning_level,omitempty"`
+	ReasoningEffortMap       map[string]string    `json:"reasoning_effort_map,omitempty"`
 }
 
 type AnthropicModel struct {

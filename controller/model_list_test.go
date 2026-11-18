@@ -710,3 +710,85 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+func TestListAndRetrieveModelsIncludeCapabilitiesAnd404(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	withTieredBillingConfig(t,
+		map[string]string{"auto": "tiered_expr"},
+		map[string]string{"auto": `tier("base", p * 0 + c * 0)`},
+	)
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+
+	ch := &model.Channel{
+		Name:   "router",
+		Type:   constant.ChannelTypeOpenAI,
+		Key:    "k",
+		Status: common.ChannelStatusEnabled,
+		Models: "auto",
+		Group:  "default",
+	}
+	require.NoError(t, db.Create(ch).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group:     "default",
+		Model:     "auto",
+		ChannelId: ch.Id,
+		Enabled:   true,
+	}).Error)
+	require.NoError(t, db.Create(&model.Model{
+		ModelName:    "auto",
+		Status:       1,
+		Endpoints:    `["openai"]`,
+		Capabilities: `{"context_length":131072,"max_output_tokens":32768,"input_modalities":["text","image"],"reasoning":true,"supported_reasoning_levels":["low","medium","xhigh"],"default_reasoning_level":"xhigh","reasoning_effort_map":{"high":"xhigh"}}`,
+	}).Error)
+
+	model.InitChannelCache()
+	model.RefreshPricing()
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+	ListModels(c, constant.ChannelTypeOpenAI)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var listed listModelsResponse
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &listed))
+	require.Len(t, listed.Data, 1)
+	item := listed.Data[0]
+	assert.Equal(t, "auto", item.Id)
+	require.NotNil(t, item.ContextLength)
+	assert.Equal(t, 131072, *item.ContextLength)
+	require.NotNil(t, item.MaxModelLen)
+	assert.Equal(t, 131072, *item.MaxModelLen)
+	require.NotNil(t, item.MaxOutputTokens)
+	assert.Equal(t, 32768, *item.MaxOutputTokens)
+	assert.Equal(t, []string{"text", "image"}, item.InputModalities)
+	assert.Equal(t, []string{"low", "medium", "xhigh"}, item.SupportedReasoningLevels)
+	assert.Equal(t, map[string]string{"high": "xhigh"}, item.ReasoningEffortMap)
+
+	// Retrieve existing custom model -> 200 with enriched fields
+	rRec := httptest.NewRecorder()
+	rc, _ := gin.CreateTestContext(rRec)
+	rc.Request = httptest.NewRequest(http.MethodGet, "/v1/models/auto", nil)
+	rc.Params = gin.Params{{Key: "model", Value: "auto"}}
+	common.SetContextKey(rc, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(rc, constant.ContextKeyTokenGroup, "default")
+	RetrieveModel(rc, constant.ChannelTypeOpenAI)
+	require.Equal(t, http.StatusOK, rRec.Code)
+	var retrieved dto.OpenAIModels
+	require.NoError(t, common.Unmarshal(rRec.Body.Bytes(), &retrieved))
+	require.NotNil(t, retrieved.ContextLength)
+	assert.Equal(t, 131072, *retrieved.ContextLength)
+
+	// Retrieve missing model -> 404 model_not_found
+	mRec := httptest.NewRecorder()
+	mc, _ := gin.CreateTestContext(mRec)
+	mc.Request = httptest.NewRequest(http.MethodGet, "/v1/models/nonexistent", nil)
+	mc.Params = gin.Params{{Key: "model", Value: "nonexistent"}}
+	common.SetContextKey(mc, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(mc, constant.ContextKeyTokenGroup, "default")
+	RetrieveModel(mc, constant.ChannelTypeOpenAI)
+	require.Equal(t, http.StatusNotFound, mRec.Code)
+	assert.Contains(t, mRec.Body.String(), `"model_not_found"`)
+}

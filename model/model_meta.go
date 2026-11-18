@@ -32,6 +32,19 @@ type BoundChannel struct {
 	Type int    `json:"type"`
 }
 
+type ModelCapabilities struct {
+	ContextLength            *int              `json:"context_length,omitempty"`
+	MaxModelLen              *int              `json:"max_model_len,omitempty"`
+	MaxOutputTokens          *int              `json:"max_output_tokens,omitempty"`
+	MaxCompletionTokens      *int              `json:"max_completion_tokens,omitempty"`
+	InputModalities          []string          `json:"input_modalities,omitempty"`
+	OutputModalities         []string          `json:"output_modalities,omitempty"`
+	Reasoning                *bool             `json:"reasoning,omitempty"`
+	SupportedReasoningLevels []string          `json:"supported_reasoning_levels,omitempty"`
+	DefaultReasoningLevel    string            `json:"default_reasoning_level,omitempty"`
+	ReasoningEffortMap       map[string]string `json:"reasoning_effort_map,omitempty"`
+}
+
 type Model struct {
 	Id                 int            `json:"id"`
 	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
@@ -40,6 +53,7 @@ type Model struct {
 	Tags               string         `json:"tags,omitempty" gorm:"type:varchar(255)"`
 	VendorID           int            `json:"vendor_id,omitempty" gorm:"index"`
 	Endpoints          string         `json:"endpoints,omitempty" gorm:"type:text"`
+	Capabilities       string         `json:"capabilities,omitempty" gorm:"type:text"`
 	SupportedEndpoints []string       `json:"supported_endpoints,omitempty" gorm:"-"`
 	Status             int            `json:"status" gorm:"default:1"`
 	SyncOfficial       int            `json:"sync_official" gorm:"default:1"`
@@ -265,8 +279,35 @@ func (mi *Model) Update() error {
 		}
 		mi.UpdatedTime = common.GetTimestamp()
 		return tx.Model(&Model{}).Where("id = ?", mi.Id).
-			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
+			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "capabilities", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
 	})
+}
+
+// GetResolvedModelCapabilities resolves per-model capability overrides from enabled
+// `models` metadata rows using exact, prefix, suffix, and contains precedence.
+func GetResolvedModelCapabilities(names []string) map[string]*ModelCapabilities {
+	resolved := make(map[string]*ModelCapabilities)
+	names = normalizeLookupValues(names)
+	if DB == nil || len(names) == 0 {
+		return resolved
+	}
+	var records []Model
+	if err := DB.Where("status = ? AND capabilities IS NOT NULL AND capabilities <> ''", 1).Find(&records).Error; err != nil {
+		return resolved
+	}
+	matched := resolveModelMetadata(records, names)
+	for _, name := range names {
+		rec := matched[name]
+		if rec == nil || strings.TrimSpace(rec.Capabilities) == "" {
+			continue
+		}
+		var caps ModelCapabilities
+		if err := common.UnmarshalJsonStr(rec.Capabilities, &caps); err != nil {
+			continue
+		}
+		resolved[name] = &caps
+	}
+	return resolved
 }
 
 func (mi *Model) Delete() error {

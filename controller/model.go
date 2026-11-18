@@ -176,6 +176,10 @@ func getPreferredModelOwners(modelNames []string, groups []string) map[string]st
 }
 
 func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.OpenAIModels {
+	return buildOpenAIModelWithCapabilities(modelName, ownerByModel, nil)
+}
+
+func buildOpenAIModelWithCapabilities(modelName string, ownerByModel map[string]string, capsByModel map[string]*model.ModelCapabilities) dto.OpenAIModels {
 	var oaiModel dto.OpenAIModels
 	if staticModel, ok := openAIModelsMap[modelName]; ok {
 		oaiModel = staticModel
@@ -191,7 +195,72 @@ func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.Open
 		oaiModel.OwnedBy = owner
 	}
 	oaiModel.SupportedEndpointTypes = model.GetModelSupportEndpointTypes(modelName)
+	if caps := capsByModel[modelName]; caps != nil {
+		oaiModel.ContextLength = caps.ContextLength
+		if caps.MaxModelLen != nil {
+			oaiModel.MaxModelLen = caps.MaxModelLen
+		} else if caps.ContextLength != nil {
+			oaiModel.MaxModelLen = caps.ContextLength
+		}
+		oaiModel.MaxOutputTokens = caps.MaxOutputTokens
+		if caps.MaxCompletionTokens != nil {
+			oaiModel.MaxCompletionTokens = caps.MaxCompletionTokens
+		} else if caps.MaxOutputTokens != nil {
+			oaiModel.MaxCompletionTokens = caps.MaxOutputTokens
+		}
+		oaiModel.InputModalities = caps.InputModalities
+		oaiModel.OutputModalities = caps.OutputModalities
+		oaiModel.Reasoning = caps.Reasoning
+		oaiModel.SupportedReasoningLevels = caps.SupportedReasoningLevels
+		oaiModel.DefaultReasoningLevel = caps.DefaultReasoningLevel
+		oaiModel.ReasoningEffortMap = caps.ReasoningEffortMap
+	}
 	return oaiModel
+}
+
+func resolveUserVisibleModelNames(c *gin.Context) ([]string, modelListGroups, error) {
+	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
+	if !acceptUnsetRatioModel {
+		userId := c.GetInt("id")
+		if userId > 0 {
+			userSettings, _ := model.GetUserSetting(userId, false)
+			if userSettings.AcceptUnsetRatioModel {
+				acceptUnsetRatioModel = true
+			}
+		}
+	}
+
+	userModelNames := make([]string, 0)
+	groups, err := getModelListGroups(c)
+	if err != nil {
+		return nil, modelListGroups{}, err
+	}
+	ownerGroups := groups.ownerGroups
+	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
+	var tokenModelLimit map[string]bool
+	if modelLimitEnable {
+		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+		if ok {
+			tokenModelLimit, _ = s.(map[string]bool)
+		}
+		if tokenModelLimit == nil {
+			tokenModelLimit = map[string]bool{}
+		}
+	}
+	models := service.GetGroupsEnabledModels(ownerGroups)
+	for _, modelName := range models {
+		if modelLimitEnable {
+			matchingName := ratio_setting.RoutingMatchModelName(modelName)
+			if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
+				continue
+			}
+		}
+		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+			continue
+		}
+		userModelNames = append(userModelNames, modelName)
+	}
+	return userModelNames, groups, nil
 }
 
 type modelListGroups struct {
@@ -231,19 +300,7 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 }
 
 func ListModels(c *gin.Context, modelType int) {
-	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
-	if !acceptUnsetRatioModel {
-		userId := c.GetInt("id")
-		if userId > 0 {
-			userSettings, _ := model.GetUserSetting(userId, false)
-			if userSettings.AcceptUnsetRatioModel {
-				acceptUnsetRatioModel = true
-			}
-		}
-	}
-
-	userModelNames := make([]string, 0)
-	groups, err := getModelListGroups(c)
+	userModelNames, groups, err := resolveUserVisibleModelNames(c)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
@@ -252,38 +309,15 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
-	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	var tokenModelLimit map[string]bool
-	if modelLimitEnable {
-		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-		if ok {
-			tokenModelLimit, _ = s.(map[string]bool)
-		}
-		if tokenModelLimit == nil {
-			tokenModelLimit = map[string]bool{}
-		}
-	}
-	models := service.GetGroupsEnabledModels(ownerGroups)
-	for _, modelName := range models {
-		if modelLimitEnable {
-			matchingName := ratio_setting.RoutingMatchModelName(modelName)
-			if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
-				continue
-			}
-		}
-		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
-			continue
-		}
-		userModelNames = append(userModelNames, modelName)
-	}
 
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
 	}
+	capsByModel := model.GetResolvedModelCapabilities(userModelNames)
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
-		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
+		userOpenAiModels = append(userOpenAiModels, buildOpenAIModelWithCapabilities(modelName, ownerByModel, capsByModel))
 	}
 
 	switch modelType {
@@ -311,11 +345,18 @@ func ListModels(c *gin.Context, modelType int) {
 		})
 	case constant.ChannelTypeGemini:
 		userGeminiModels := make([]dto.GeminiModel, len(userOpenAiModels))
-		for i, model := range userOpenAiModels {
-			userGeminiModels[i] = dto.GeminiModel{
-				Name:        model.Id,
-				DisplayName: model.Id,
+		for i, item := range userOpenAiModels {
+			gm := dto.GeminiModel{
+				Name:        item.Id,
+				DisplayName: item.Id,
 			}
+			if item.ContextLength != nil {
+				gm.InputTokenLimit = *item.ContextLength
+			}
+			if item.MaxOutputTokens != nil {
+				gm.OutputTokenLimit = *item.MaxOutputTokens
+			}
+			userGeminiModels[i] = gm
 		}
 		c.JSON(200, gin.H{
 			"models":        userGeminiModels,
@@ -362,7 +403,26 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	var aiModel dto.OpenAIModels
+	found := false
+
+	userModelNames, groups, err := resolveUserVisibleModelNames(c)
+	if err == nil && slices.Contains(userModelNames, modelId) {
+		ownerByModel := map[string]string{}
+		if len(groups.ownerGroups) > 0 {
+			ownerByModel = getPreferredModelOwners([]string{modelId}, groups.ownerGroups)
+		}
+		capsByModel := model.GetResolvedModelCapabilities([]string{modelId})
+		aiModel = buildOpenAIModelWithCapabilities(modelId, ownerByModel, capsByModel)
+		found = true
+	} else if model.DB == nil {
+		if staticModel, ok := openAIModelsMap[modelId]; ok {
+			aiModel = staticModel
+			found = true
+		}
+	}
+
+	if found {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{
@@ -374,15 +434,16 @@ func RetrieveModel(c *gin.Context, modelType int) {
 		default:
 			c.JSON(200, aiModel)
 		}
-	} else {
-		openAIError := types.OpenAIError{
-			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
-			Type:    "invalid_request_error",
-			Param:   "model",
-			Code:    "model_not_found",
-		}
-		c.JSON(200, gin.H{
-			"error": openAIError,
-		})
+		return
 	}
+
+	openAIError := types.OpenAIError{
+		Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+		Type:    "invalid_request_error",
+		Param:   "model",
+		Code:    "model_not_found",
+	}
+	c.JSON(http.StatusNotFound, gin.H{
+		"error": openAIError,
+	})
 }
