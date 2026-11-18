@@ -127,3 +127,103 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, "default", selectedGroup)
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
 }
+
+func TestAllowedPathsFilterPreventsCrossDomainFailover(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+
+	// Media channel (priority 10) restricts allowed_paths to image/video routes.
+	mediaPrio := int64(10)
+	chatPrio := int64(20)
+	weight := uint(10)
+	mediaSetting := `{"allowed_paths":["/v1/images/*","/v1/videos*"]}`
+	require.NoError(t, db.Create(&model.Channel{
+		Id:       3101,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "k-media",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "media",
+		Weight:   &weight,
+		Models:   "auto",
+		Group:    "default",
+		Priority: &mediaPrio,
+		Setting:  &mediaSetting,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group:     "default",
+		Model:     "auto",
+		ChannelId: 3101,
+		Enabled:   true,
+		Priority:  &mediaPrio,
+		Weight:    weight,
+	}).Error)
+
+	// Chat channel (priority 20) serves all paths.
+	require.NoError(t, db.Create(&model.Channel{
+		Id:       3102,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "k-chat",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "chat",
+		Weight:   &weight,
+		Models:   "auto",
+		Group:    "default",
+		Priority: &chatPrio,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group:     "default",
+		Model:     "auto",
+		ChannelId: 3102,
+		Enabled:   true,
+		Priority:  &chatPrio,
+		Weight:    weight,
+	}).Error)
+
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+
+	// /v1/images/generations selects Channel 3101 on priority or retry if chat failed; here verify AllowedPaths accepts /v1/images/generations on 3101.
+	okMedia, _ := model.ChannelSatisfiesFilters(
+		&model.Channel{Id: 3101, Type: constant.ChannelTypeOpenAI, Setting: &mediaSetting},
+		"auto",
+		nil,
+	)
+	assert.True(t, okMedia)
+
+	// On /v1/chat/completions, both initial attempt (retry=0) and retry attempt (retry=1) must ONLY select 3102 and NEVER fail over to 3101.
+	ctxChat, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(ctxChat, constant.ContextKeyUserGroup, "default")
+	retry := 0
+	param := &RetryParam{
+		Ctx:         ctxChat,
+		TokenGroup:  "default",
+		ModelName:   "auto",
+		RequestPath: "/v1/chat/completions",
+		Retry:       &retry,
+	}
+	ch0, _, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, ch0)
+	assert.Equal(t, 3102, ch0.Id)
+
+	param.IncreaseRetry()
+	ch1, _, err := CacheGetRandomSatisfiedChannel(param)
+	require.NoError(t, err)
+	require.NotNil(t, ch1)
+	assert.Equal(t, 3102, ch1.Id)
+
+	// On /v1/images/generations with priority filter simulated or retry=1 (after 3102), 3101 is eligible!
+	ctxImg, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(ctxImg, constant.ContextKeyUserGroup, "default")
+	imgRetry := 1
+	chImg, _, err := CacheGetRandomSatisfiedChannel(&RetryParam{
+		Ctx:         ctxImg,
+		TokenGroup:  "default",
+		ModelName:   "auto",
+		RequestPath: "/v1/images/generations",
+		Retry:       &imgRetry,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, chImg)
+	assert.Equal(t, 3101, chImg.Id)
+}
