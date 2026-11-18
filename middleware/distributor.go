@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -41,8 +42,9 @@ func Distribute() func(c *gin.Context) {
 		}()
 		constraints := service.GetChannelConstraints(c)
 		constraints.AddFilter(taskdto.ChannelFilter{
-			Kind:        taskdto.FilterRequestPath,
-			RequestPath: c.Request.URL.Path,
+			Kind:            taskdto.FilterRequestPath,
+			RequestPath:     c.Request.URL.Path,
+			CustomRelayOnly: c.GetBool("custom_relay_route"),
 		})
 		service.AppendTaskPluginIdentityFilter(c, c.GetString("expected_task_plugin_key"))
 		modelRequest, shouldSelectChannel, err := getModelRequest(c)
@@ -427,6 +429,26 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	var err error
 	if modelName := c.GetString("resolved_task_model"); modelName != "" {
 		modelRequest.Model = modelName
+	} else if c.GetBool("custom_relay_route") {
+		storage, storageErr := common.GetBodyStorage(c)
+		if storageErr != nil {
+			return nil, false, storageErr
+		}
+		rawBody, readErr := storage.Bytes()
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			req, reqErr := getModelFromRequest(c)
+			if reqErr != nil {
+				return nil, false, reqErr
+			}
+			modelRequest.Model = req.Model
+			modelRequest.Group = req.Group
+		}
+		if modelRequest.Model == "" {
+			modelRequest.Model = c.GetString("custom_relay_default_model")
+		}
 	} else if strings.Contains(c.Request.URL.Path, "/mj/") {
 		relayMode := relayconstant.Path2RelayModeMidjourney(c.Request.URL.Path)
 		if relayMode == relayconstant.RelayModeMidjourneyTaskFetch ||

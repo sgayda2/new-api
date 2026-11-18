@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pluginkit"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 )
 
@@ -120,6 +121,7 @@ type RoutingGeneration struct {
 	protocolIndex        map[string][]ProtocolBinding
 	plugins              []*LoadedPlugin
 	routes               []RouteBinding
+	relayRoutes          []RelayRouteBinding
 	runtime              http.Handler
 	retainCurrent        map[string]struct{}
 	// factoryKeys are the keys of the built-in plugins, overridden or
@@ -289,6 +291,44 @@ func (g *RoutingGeneration) RouteGroups() []RouteGroup {
 			position = len(groups)
 			positions[indexKey] = position
 			groups = append(groups, RouteGroup{Method: binding.Route.Method, Shape: shape, GinPath: "/" + strings.Join(segments, "/")})
+		}
+		groups[position].Bindings = append(groups[position].Bindings, binding)
+	}
+	return groups
+}
+
+// RelayRouteBinding links a custom meta.relay entry on a Type-61 provider
+// plugin to its LoadedPlugin.
+type RelayRouteBinding struct {
+	Plugin *LoadedPlugin
+	Route  dto.AdvancedCustomRoute
+}
+
+// RelayRouteGroup groups all provider-plugin custom relay bindings sharing an
+// exact incoming HTTP path in deterministic plugin key order.
+type RelayRouteGroup struct {
+	Method   string
+	Path     string
+	Bindings []RelayRouteBinding
+}
+
+// RelayRouteGroups returns custom HTTP routes declared via meta.relay on
+// Type-61 provider plugins (excluding discovery/balance routes and {model}
+// parameterized paths).
+func (g *RoutingGeneration) RelayRouteGroups() []RelayRouteGroup {
+	if g == nil || len(g.relayRoutes) == 0 {
+		return nil
+	}
+	groups := make([]RelayRouteGroup, 0, len(g.relayRoutes))
+	positions := make(map[string]int, len(g.relayRoutes))
+	for _, binding := range g.relayRoutes {
+		incoming := strings.TrimSpace(binding.Route.IncomingPath)
+		indexKey := http.MethodPost + " " + incoming
+		position, exists := positions[indexKey]
+		if !exists {
+			position = len(groups)
+			positions[indexKey] = position
+			groups = append(groups, RelayRouteGroup{Method: http.MethodPost, Path: incoming})
 		}
 		groups[position].Bindings = append(groups[position].Bindings, binding)
 	}
@@ -563,6 +603,20 @@ func buildRoutingGenerationFromPlugins(effective map[string]*LoadedPlugin, numbe
 			indexKey := binding.Route.Method + " " + shape
 			generation.routeIndex[indexKey] = append(generation.routeIndex[indexKey], binding)
 			generation.routes = append(generation.routes, binding)
+		}
+
+		for _, route := range plugin.Meta.Relay {
+			incoming := strings.TrimSpace(route.IncomingPath)
+			if incoming == "" || !strings.HasPrefix(incoming, "/") ||
+				incoming == dto.AdvancedCustomModelListPath ||
+				incoming == dto.AdvancedCustomBalancePath ||
+				strings.ContainsAny(incoming, "{}:*") {
+				continue
+			}
+			generation.relayRoutes = append(generation.relayRoutes, RelayRouteBinding{
+				Plugin: plugin,
+				Route:  route,
+			})
 		}
 
 		for _, claim := range plugin.Meta.Protocols {

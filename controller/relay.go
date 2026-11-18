@@ -55,7 +55,11 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 	case relayconstant.RelayModeToolsSearch, relayconstant.RelayModeToolsFetch:
 		err = relay.DeepSeekToolsHelper(c, info)
 	default:
-		err = relay.TextHelper(c, info)
+		if info.RelayFormat == types.RelayFormatCustom {
+			err = relay.CustomRelayHelper(c, info)
+		} else {
+			err = relay.TextHelper(c, info)
+		}
 	}
 	return err
 }

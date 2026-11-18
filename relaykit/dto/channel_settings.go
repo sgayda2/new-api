@@ -236,6 +236,7 @@ type AdvancedCustomRoute struct {
 	UpstreamPath           string                   `json:"upstream_path,omitempty"`
 	Converter              string                   `json:"converter,omitempty"`
 	Models                 []string                 `json:"models,omitempty"`
+	DefaultModel           string                   `json:"default_model,omitempty"`
 	Auth                   *AdvancedCustomRouteAuth `json:"auth,omitempty"`
 	PassThroughBodyEnabled bool                     `json:"pass_through_body_enabled,omitempty"`
 }
@@ -534,6 +535,7 @@ func (c *AdvancedCustomConfig) Validate() error {
 		route.IncomingPath = strings.TrimSpace(route.IncomingPath)
 		upstreamPath := strings.TrimSpace(route.UpstreamPath)
 		route.Converter = strings.TrimSpace(route.Converter)
+		route.DefaultModel = strings.TrimSpace(route.DefaultModel)
 		if route.Converter == "" {
 			route.Converter = advancedCustomConverterNone
 		}
@@ -564,6 +566,9 @@ func (c *AdvancedCustomConfig) Validate() error {
 			if len(normalizeAdvancedCustomRouteModels(route.Models)) > 0 {
 				return fmt.Errorf("advanced_custom.advanced_routes[%d].models must be empty for %s", i, managementRouteName)
 			}
+			if route.DefaultModel != "" {
+				return fmt.Errorf("advanced_custom.advanced_routes[%d].default_model must be empty for %s", i, managementRouteName)
+			}
 			if route.Converter != advancedCustomConverterNone {
 				return fmt.Errorf("advanced_custom.advanced_routes[%d].converter must be none for %s", i, managementRouteName)
 			}
@@ -576,6 +581,9 @@ func (c *AdvancedCustomConfig) Validate() error {
 		}
 		if err := validateAdvancedCustomRouteModels(i, route.IncomingPath, route.Models, paths); err != nil {
 			return err
+		}
+		if route.DefaultModel != "" && !route.AcceptsModel(route.DefaultModel) {
+			return fmt.Errorf("advanced_custom.advanced_routes[%d].default_model %q is not in models", i, route.DefaultModel)
 		}
 
 		if upstreamPath == "" {
