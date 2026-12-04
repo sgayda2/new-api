@@ -15,6 +15,7 @@ const (
 	RelayFormatOpenAIRealtime                        = "openai_realtime"
 	RelayFormatRerank                                = "rerank"
 	RelayFormatEmbedding                             = "embedding"
+	RelayFormatCustom                                = "custom"
 
 	RelayFormatTask    = "task"
 	RelayFormatMjProxy = "mj_proxy"

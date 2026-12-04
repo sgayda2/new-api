@@ -45,6 +45,7 @@ const (
 type ChannelFilter struct {
 	Kind                   ChannelFilterKind
 	RequestPath            string
+	CustomRelayOnly        bool
 	TaskPluginKey          string
 	TaskPluginKeys         []string
 	TaskPluginChannelTypes []int

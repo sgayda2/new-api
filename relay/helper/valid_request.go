@@ -1,15 +1,18 @@
 package helper
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -48,6 +51,8 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 		request, err = GetAndValidOpenAIImageRequest(c, relayMode)
 	case types.RelayFormatEmbedding:
 		request, err = GetAndValidateEmbeddingRequest(c, relayMode)
+	case types.RelayFormatCustom:
+		request, err = GetAndValidateCustomRelayRequest(c)
 	case types.RelayFormatRerank:
 		request, err = GetAndValidateRerankRequest(c)
 	case types.RelayFormatOpenAIAudio:
@@ -191,6 +196,41 @@ func GetAndValidateDeepSeekToolsRequest(c *gin.Context) (*dto.DeepSeekToolsReque
 		return nil, errors.New("request body is empty")
 	}
 	request.RawBody = rawBody
+	return request, nil
+}
+
+// GetAndValidateCustomRelayRequest validates a request targeting a custom
+// meta.relay route, preserving the raw JSON body and falling back to the
+// route's distributed model when the payload omits "model".
+func GetAndValidateCustomRelayRequest(c *gin.Context) (*dto.CustomRelayRequest, error) {
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return nil, err
+	}
+	rawBody, err := storage.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr == nil {
+		c.Request.Body = io.NopCloser(storage)
+	}
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		rawBody = []byte("{}")
+	}
+	request := &dto.CustomRelayRequest{}
+	if len(trimmed) > 0 {
+		if err := common.Unmarshal(trimmed, request); err != nil {
+			return nil, err
+		}
+	}
+	request.RawBody = bytes.Clone(rawBody)
+	if request.Model == "" {
+		request.Model = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	if request.Model == "" {
+		return nil, errors.New("model is required")
+	}
 	return request, nil
 }
 

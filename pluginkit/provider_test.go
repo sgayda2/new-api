@@ -137,12 +137,17 @@ func TestRelayRouteValidation(t *testing.T) {
 		"chained unknown":      {`[{incoming_path: "/v1/chat/completions", upstream_path: "/x", converter: "made_up+plugin"}]`, "is not registered"},
 		"chained wrong path":   {`[{incoming_path: "/v1/messages", upstream_path: "/x", converter: "openai_chat_completions_to_anthropic_messages+plugin"}]`, "does not match incoming_path"},
 		"chained pass through": {`[{incoming_path: "/v1/chat/completions", upstream_path: "/x", converter: "openai_chat_completions_to_anthropic_messages+plugin", pass_through_body_enabled: true}]`, "pass_through_body_enabled"},
+		"default model invalid": {`[{incoming_path: "/v1/systemone", upstream_path: "/v1/systemone", models: ["a"], default_model: "b"}]`, `default_model "b" is not in models`},
+		"default model on mgmt": {`[{incoming_path: "/v1/models", upstream_path: "/models", default_model: "a"}]`, "default_model must be empty"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := CompilePlugin(providerPlugin(tc.relay, providerConverters), Options{})
 			require.ErrorContains(t, err, tc.message)
 		})
 	}
+
+	custom := compileProviderPlugin(t, `[{incoming_path: "/v1/systemone", upstream_path: "/v1/systemone", converter: "plugin", models: ["auto"], default_model: "auto"}]`, providerConverters)
+	assert.Equal(t, "auto", custom.Meta.Relay[0].DefaultModel)
 }
 
 func TestPluginConverterNeedsAllHooksAndARoute(t *testing.T) {

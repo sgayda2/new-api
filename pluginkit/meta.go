@@ -1429,7 +1429,7 @@ func normalizeV1Meta(meta *Meta) error {
 // relayErrorNames renames Advanced Custom validation errors for manifests.
 var relayErrorNames = strings.NewReplacer("advanced_custom.advanced_routes", "plugin meta relay", "advanced_routes[", "relay[")
 
-var relayRouteFields = []string{"incoming_path", "upstream_path", "converter", "models", "auth", "pass_through_body_enabled", relayDefaultEnabledField}
+var relayRouteFields = []string{"incoming_path", "upstream_path", "converter", "models", "default_model", "auth", "pass_through_body_enabled", relayDefaultEnabledField}
 
 // relayDefaultEnabledField says whether a new channel serves the route. Only a
 // plugin route has it.

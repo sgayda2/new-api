@@ -2303,3 +2303,80 @@ export function ingress(ctx, req) {
 	require.NoError(t, model.DB.Order("id DESC").First(&task).Error)
 	assert.Equal(t, "mail [email] a cat", task.Prompt)
 }
+
+func TestProviderPluginCustomRelayRoutes(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	ratio_setting.InitRatioSettings()
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.Option{}, &model.Task{}, &model.QuotaData{},
+		&model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.UserAccessToken{}))
+	previousMemory, previousLog, previousBatch := common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled
+	common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled = true, true, false
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled, common.LogConsumeEnabled, common.BatchUpdateEnabled = previousMemory, previousLog, previousBatch
+	})
+	service.InitHttpClient()
+
+	user := model.User{Username: "custom-relay", Status: common.UserStatusEnabled, Group: "default", Quota: 100_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: relayTestToken, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100_000_000, Group: "default"}
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	engine := gin.New()
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+	pluginDispatcher := SetPluginRouter(engine)
+	engine.NoRoute(pluginDispatcher)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.SetGenerationPreparer(nil) })
+
+	harness := &relayHarness{upstream: newFakeUpstream(t), userID: user.Id, tokenID: token.Id}
+	harness.gateway = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		harness.active.Add(1)
+		defer harness.active.Add(-1)
+		engine.ServeHTTP(w, r)
+	}))
+	t.Cleanup(harness.gateway.Close)
+
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "decision-router", name: "Decision Router", version: "1.0.0", author: {name: "Test"},
+  relay: [
+    {incoming_path: "/v1/systemone", upstream_path: "/v1/systemone", converter: "plugin", default_model: "`+relayTestModel+`"},
+    {incoming_path: "/systemone", upstream_path: "/v1/systemone", converter: "plugin", default_model: "`+relayTestModel+`"}
+  ]
+};
+export function convertRequest(ctx, req) {
+  const out = Object.assign({}, req.body || {});
+  out.routed_via = ctx.path;
+  return { body: out };
+}
+export function convertResponse(ctx, resp) {
+  return { body: resp.body, contentType: "application/json" };
+}
+export function convertStreamEvent() { return { events: [] }; }`)
+
+	// Higher-priority plain OpenAI channel serving the same default_model must
+	// NOT be picked for custom plugin routes.
+	openaiChan := harness.newChannel(constant.ChannelTypeOpenAI, "openai-secret")
+	openaiChan.Priority = common.GetPointer(int64(100))
+	harness.install(t, openaiChan)
+
+	pluginChan := harness.pluginChannel("decision-router", "plugin-secret")
+	pluginChan.Priority = common.GetPointer(int64(1))
+	harness.install(t, pluginChan)
+
+	harness.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		assert.Equal(t, "/v1/systemone", request.URL)
+		assert.Equal(t, "plugin-secret", strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "))
+		assert.Equal(t, "route this", gjson.Get(request.Body, "prompt").Str)
+		assert.Equal(t, "fast", gjson.Get(request.Body, "candidates.0").Str)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"decision":"fast","confidence":0.99,"routed_via":"`+gjson.Get(request.Body, "routed_via").Str+`"}`)
+	}
+
+	for _, path := range []string{"/v1/systemone", "/systemone"} {
+		outcome := harness.post(t, path, `{"prompt":"route this","candidates":["fast","deep"]}`)
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		assert.Equal(t, "fast", gjson.Get(outcome.body, "decision").Str)
+		assert.Equal(t, path, gjson.Get(outcome.body, "routed_via").Str)
+	}
+	assert.Len(t, harness.upstream.captured(), 2)
+}

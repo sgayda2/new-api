@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -39,16 +40,18 @@ func (s *pluginDispatchState) markHit() {
 }
 
 type pluginRouteHandlers func(*jsplugin.RoutingGeneration, jsplugin.RouteGroup) []gin.HandlerFunc
+type customRelayRouteHandlers func(*jsplugin.RoutingGeneration, jsplugin.RelayRouteGroup) []gin.HandlerFunc
 
 type pluginGenerationBuilder struct {
 	staticRoutes []gin.RouteInfo
 	// hostSegments are the first path segments the host serves: api and the
 	// literal first segment of every static route.
-	hostSegments   map[string]struct{}
-	trustedProxies []string
-	routeHandlers  pluginRouteHandlers
-	registerRoute  func(*gin.Engine, jsplugin.RouteGroup, []gin.HandlerFunc)
-	configure      func(*gin.Engine) error
+	hostSegments     map[string]struct{}
+	trustedProxies   []string
+	routeHandlers    pluginRouteHandlers
+	relayHandlers    customRelayRouteHandlers
+	registerRoute    func(*gin.Engine, jsplugin.RouteGroup, []gin.HandlerFunc)
+	configure        func(*gin.Engine) error
 }
 
 type pluginRouteDispatcher struct {
@@ -89,6 +92,7 @@ func newPluginGenerationBuilder(staticRoutes []gin.RouteInfo, trustedProxies []s
 		hostSegments:   map[string]struct{}{"api": {}},
 		trustedProxies: append([]string(nil), trustedProxies...),
 		routeHandlers:  handlers,
+		relayHandlers:  productionCustomRelayRouteHandlers,
 	}
 	for _, staticRoute := range staticRoutes {
 		first, _, _ := strings.Cut(strings.TrimPrefix(staticRoute.Path, "/"), "/")
@@ -154,6 +158,44 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 		middleware.PrepareTaskPluginRoute(),
 		middleware.Distribute(),
 		controller.RelayTask,
+	}
+}
+
+func productionCustomRelayRouteHandlers(_ *jsplugin.RoutingGeneration, group jsplugin.RelayRouteGroup) []gin.HandlerFunc {
+	defaultModel := ""
+	for _, binding := range group.Bindings {
+		if candidate := strings.TrimSpace(binding.Route.DefaultModel); candidate != "" {
+			defaultModel = candidate
+			break
+		}
+	}
+	if defaultModel == "" {
+		for _, binding := range group.Bindings {
+			if len(binding.Route.Models) == 1 {
+				candidate := strings.TrimSpace(binding.Route.Models[0])
+				if candidate != "" && !strings.HasPrefix(candidate, "re:") {
+					defaultModel = candidate
+					break
+				}
+			}
+		}
+	}
+	pinCustomRelay := func(c *gin.Context) {
+		c.Set("custom_relay_route", true)
+		if defaultModel != "" {
+			c.Set("custom_relay_default_model", defaultModel)
+		}
+		c.Next()
+	}
+	return []gin.HandlerFunc{
+		pinCustomRelay,
+		middleware.TokenAuth(),
+		middleware.SystemPerformanceCheck(),
+		middleware.ModelRequestRateLimit(),
+		middleware.Distribute(),
+		func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatCustom)
+		},
 	}
 }
 
@@ -365,9 +407,32 @@ func (b *pluginGenerationBuilder) buildInnerEngine(generation *jsplugin.RoutingG
 		c.AbortWithStatus(http.StatusMethodNotAllowed)
 	})
 
-	for _, group := range generation.RouteGroups() {
+	taskGroups := generation.RouteGroups()
+	for _, group := range taskGroups {
 		currentPlugin = group.Bindings[0].Plugin.Meta.Key
 		b.registerRoute(engine, group, b.routeHandlers(generation, group))
+	}
+	if b.relayHandlers != nil {
+		for _, relayGroup := range generation.RelayRouteGroups() {
+			if strings.HasPrefix(relayGroup.Path, "/api/") || relayGroup.Path == "/api" {
+				continue
+			}
+			if b.routeAnsweredByHost(jsplugin.Route{Method: relayGroup.Method, Path: relayGroup.Path}) {
+				continue
+			}
+			overlapsTask := false
+			for _, taskGroup := range taskGroups {
+				if taskGroup.Method == relayGroup.Method && routePatternsIntersect(relayGroup.Path, taskGroup.GinPath) {
+					overlapsTask = true
+					break
+				}
+			}
+			if overlapsTask {
+				continue
+			}
+			currentPlugin = relayGroup.Bindings[0].Plugin.Meta.Key
+			engine.Handle(relayGroup.Method, relayGroup.Path, b.relayHandlers(generation, relayGroup)...)
+		}
 	}
 	currentPlugin = ""
 	return engine, "", nil

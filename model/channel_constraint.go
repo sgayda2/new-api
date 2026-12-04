@@ -95,6 +95,16 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if filter.RequestPath == "" {
 			return true
 		}
+		if filter.CustomRelayOnly {
+			if constant.IsAdvancedCustomChannel(ch.Type) {
+				config := ch.GetOtherSettings().AdvancedCustom
+				return config != nil && config.SupportsPathForModel(filter.RequestPath, modelName)
+			}
+			if ch.Type == constant.ChannelTypeTaskPlugin {
+				return providerChannelServes(ch, filter.RequestPath, modelName)
+			}
+			return false
+		}
 		if !constant.IsAdvancedCustomChannel(ch.Type) {
 			return true
 		}
